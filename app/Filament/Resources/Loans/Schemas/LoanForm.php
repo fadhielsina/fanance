@@ -2,10 +2,12 @@
 
 namespace App\Filament\Resources\Loans\Schemas;
 
+use App\Ai\Agents\LoanParser;
 use App\Models\Category;
 use App\Models\Loan;
 use App\Models\LoanInstallment;
 use App\Models\Service;
+use Filament\Actions\Action;
 use Filament\Forms\Components\DatePicker;
 use Filament\Forms\Components\Repeater;
 use Filament\Forms\Components\Repeater\TableColumn;
@@ -13,6 +15,7 @@ use Filament\Forms\Components\Select;
 use Filament\Forms\Components\Textarea;
 use Filament\Forms\Components\TextInput;
 use Filament\Forms\Components\ToggleButtons;
+use Filament\Notifications\Notification;
 use Filament\Resources\Pages\EditRecord;
 use Filament\Schemas\Components\Section;
 use Filament\Schemas\Components\Text;
@@ -23,8 +26,10 @@ use Filament\Support\Enums\FontWeight;
 use Filament\Support\Icons\Heroicon;
 use Filament\Support\RawJs;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Str;
 use Livewire\Component;
+use Throwable;
 
 class LoanForm
 {
@@ -40,6 +45,10 @@ class LoanForm
             ->columns(1)
             ->components([
                 Section::make('Data Pinjaman')
+                    ->key('loanData')
+                    ->afterHeader([
+                        self::fillWithAiAction(),
+                    ])
                     ->columns(['default' => 1, 'md' => 2, 'lg' => 12])
                     ->schema([
                         Select::make('category_id')
@@ -222,6 +231,130 @@ class LoanForm
         }
 
         $set('installments', $installments);
+    }
+
+    /**
+     * Header action that asks the AI to read a free-form description and fill the loan form.
+     */
+    protected static function fillWithAiAction(): Action
+    {
+        return Action::make('fillWithAi')
+            ->label('Isi dengan AI')
+            ->icon(Heroicon::OutlinedSparkles)
+            ->color('gray')
+            ->hidden(fn (?Loan $record): bool => self::isLocked($record))
+            ->modalHeading('Isi Form dengan AI')
+            ->modalDescription('Tulis data pinjaman dengan bahasa sehari-hari. Hasilnya hanya mengisi form, jadi tetap bisa dicek dan diubah sebelum disimpan.')
+            ->modalSubmitActionLabel('Isi Form')
+            ->schema([
+                Textarea::make('prompt')
+                    ->label('Data pinjaman')
+                    ->placeholder('Contoh: Kredivo paylater beli HP, 6 bulan mulai 12 Desember, 200 ribu per bulan')
+                    ->rows(4)
+                    ->maxLength(1000)
+                    ->required(),
+            ])
+            ->action(function (array $data, Get $get, Set $set): void {
+                try {
+                    $result = LoanParser::make(
+                        categoryNames: Category::active()->orderBy('name')->pluck('name')->all(),
+                        serviceNames: Service::active()->orderBy('name')->pluck('name')->all(),
+                        today: today()->toDateString(),
+                    )->prompt($data['prompt']);
+                } catch (Throwable $exception) {
+                    report($exception);
+
+                    Notification::make()
+                        ->title('AI gagal membaca data')
+                        ->body('Periksa API key di .env atau kuota provider AI, lalu coba lagi. Form tidak diubah.')
+                        ->danger()
+                        ->send();
+
+                    return;
+                }
+
+                $unfilledFields = self::applyAiResult($result->toArray(), $get, $set);
+
+                Notification::make()
+                    ->title('Form diisi oleh AI')
+                    ->body($unfilledFields === []
+                        ? 'Periksa kembali sebelum menyimpan.'
+                        : 'Belum terisi: '.implode(', ', $unfilledFields).'. Lengkapi lalu periksa sebelum menyimpan.')
+                    ->success()
+                    ->send();
+            });
+    }
+
+    /**
+     * Fill the form from the AI's structured result and rebuild the installment preview.
+     *
+     * @param  array{category?: string, service?: string, tenor?: int, start_date?: string, end_date?: string, amount?: int, description?: string}  $result
+     * @return array<int, string> Labels of the fields the AI could not fill.
+     */
+    protected static function applyAiResult(array $result, Get $get, Set $set): array
+    {
+        $categoryId = self::findActiveIdByName(Category::query(), $result['category'] ?? '');
+        $serviceId = self::findActiveIdByName(Service::query(), $result['service'] ?? '');
+        $startDate = self::parseAiDate($result['start_date'] ?? '');
+        $endDate = self::parseAiDate($result['end_date'] ?? '');
+        $tenor = (int) ($result['tenor'] ?? 0);
+        $amount = (int) ($result['amount'] ?? 0);
+
+        if ($tenor < 1 && $startDate && $endDate) {
+            $tenor = Loan::tenorBetween($startDate, $endDate);
+        }
+
+        $set('category_id', $categoryId);
+        $set('service_id', $serviceId);
+        $set('input_mode', self::INPUT_MODE_TENOR);
+        $set('start_date', $startDate);
+        $set('end_date', null);
+        $set('tenor', $tenor >= 1 && $tenor <= self::MAX_TENOR ? $tenor : null);
+        $set('amount', $amount > 0 ? $amount : null);
+
+        if (filled($result['description'] ?? null)) {
+            $set('description', $result['description']);
+        }
+
+        self::syncInstallments($get, $set, shouldResetAmounts: true);
+        self::fillEndDateFromTenor($get, $set);
+
+        return array_keys(array_filter([
+            'Kategori' => $categoryId === null,
+            'Layanan' => $serviceId === null,
+            'Start Tenor' => $startDate === null,
+            'Tenor' => blank($get('tenor')),
+            'Nominal' => blank($get('amount')),
+        ]));
+    }
+
+    /**
+     * Match a name from the AI against active master data, ignoring case.
+     *
+     * @param  Builder<Category>|Builder<Service>  $query
+     */
+    protected static function findActiveIdByName(Builder $query, string $name): ?int
+    {
+        if (blank($name)) {
+            return null;
+        }
+
+        return $query->where('is_active', true)
+            ->whereRaw('lower(name) = ?', [Str::lower(trim($name))])
+            ->value('id');
+    }
+
+    protected static function parseAiDate(string $date): ?string
+    {
+        if (! preg_match('/^\d{4}-\d{2}-\d{2}$/', $date)) {
+            return null;
+        }
+
+        try {
+            return Carbon::createFromFormat('Y-m-d', $date)->toDateString();
+        } catch (Throwable) {
+            return null;
+        }
     }
 
     protected static function isRangeMode(Get $get): bool

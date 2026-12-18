@@ -431,6 +431,35 @@ fungsi regenerasiPreview(tenor, start_date, nominal, reset_nominal):
 - Edit: perbarui field pinjaman yang tidak terkunci → `syncInstallments` dalam satu transaksi.
 - Halaman edit punya tombol **Hapus** di header.
 
+#### 6.4.3 Isi Form dengan AI
+
+Tombol **"Isi dengan AI"** (ikon sparkles) di header bagian "Data Pinjaman". Disembunyikan jika pinjaman terkunci (5.5).
+
+1. Modal "Isi Form dengan AI": textarea **Data pinjaman** (wajib, maks 1000 karakter), contoh: "Kredivo paylater beli HP, 6 bulan mulai 12 Desember, 200 ribu per bulan".
+2. Teks dikirim ke model AI beserta **daftar nama kategori & layanan aktif** dan **tanggal hari ini**. Model mengembalikan JSON terstruktur:
+
+| Field | Tipe | Arti / nilai kosong |
+|---|---|---|
+| category | string | salah satu nama kategori aktif; `""` jika tidak cocok |
+| service | string | salah satu nama layanan aktif; `""` jika tidak jelas |
+| tenor | integer | jumlah bulan; `0` jika tidak disebut |
+| start_date | string `YYYY-MM-DD` | jatuh tempo pertama; tahun ditebak = tanggal terdekat; `""` jika tidak disebut |
+| end_date | string `YYYY-MM-DD` | bulan cicilan terakhir jika disebut; `""` jika tidak |
+| amount | integer | nominal **per bulan**; "200 ribu/200rb/200k" = 200000, "1,5 juta" = 1500000; total ÷ tenor jika yang disebut total; `0` jika tidak disebut |
+| description | string | catatan singkat; `""` jika tidak ada |
+
+3. Server memvalidasi hasil sebelum mengisi form:
+   - kategori/layanan dicocokkan **tanpa membedakan huruf besar/kecil** ke data **aktif**; tidak cocok → field dibiarkan kosong (AI tidak bisa membuat master data baru);
+   - tanggal harus format `YYYY-MM-DD` yang valid;
+   - jika tenor 0 tetapi start & end ada → tenor = `tenorBetween(start, end)` (5.2);
+   - tenor di luar 1–120 dan nominal ≤ 0 dikosongkan.
+4. Form diisi (mode Input = Tenor), preview cicilan dibuat ulang dengan semua nominal = nominal per bulan, End Tenor dihitung.
+5. Notifikasi sukses "Form diisi oleh AI", dengan daftar field yang belum terisi bila ada ("Belum terisi: Kategori, Layanan …").
+6. Jika AI gagal (API key kosong, kuota habis, timeout): notifikasi merah "AI gagal membaca data", error dicatat di log, **form tidak diubah**.
+7. Hasil AI **tidak pernah langsung disimpan**; pengguna tetap menekan Simpan.
+
+Konfigurasi model: suhu 0 (jawaban konsisten), timeout 30 detik. Provider default Gemini, bisa diganti lewat env `AI_PROVIDER` (mis. `groq`, `openai`) dengan key provider tersebut.
+
 ### 6.5 Cicilan (Transaksi → Cicilan)
 
 Hanya halaman daftar. Cicilan tidak bisa dibuat, diedit, atau dihapus manual dari sini.
@@ -572,11 +601,12 @@ Halaman tunggal dengan modal.
 | Laravel | 13.46 |
 | Filament (panel admin) | 5.12 |
 | Livewire | 4.4 |
+| Laravel AI SDK (`laravel/ai`) | 1.6 |
 | Database | MySQL 8.0 (`fanance`) |
 | Test | Pest 5 (tidak dipakai, pengujian manual) |
 | Formatter | Laravel Pint |
 
-Konfigurasi `.env` penting: `APP_TIMEZONE=Asia/Jakarta` (dibaca oleh `config/app.php`), `APP_LOCALE=id`, `DB_CONNECTION=mysql`, `SESSION_DRIVER=database`, `CACHE_STORE=database`, `PHP_CLI_SERVER_WORKERS=4`.
+Konfigurasi `.env` penting: `AI_PROVIDER=gemini` + `GEMINI_API_KEY=...` (fitur Isi dengan AI), `APP_TIMEZONE=Asia/Jakarta` (dibaca oleh `config/app.php`), `APP_LOCALE=id`, `DB_CONNECTION=mysql`, `SESSION_DRIVER=database`, `CACHE_STORE=database`, `PHP_CLI_SERVER_WORKERS=4`.
 
 Menjalankan:
 ```
@@ -605,6 +635,8 @@ php artisan serve        # buka http://localhost:8000/admin
 | Pinjaman: resource | `app/Filament/Resources/Loans/LoanResource.php` |
 | Pinjaman: form, mode input, preview, regenerasi | `app/Filament/Resources/Loans/Schemas/LoanForm.php` |
 | Pinjaman: tabel daftar | `app/Filament/Resources/Loans/Tables/LoansTable.php` |
+| Agent AI pembaca teks pinjaman (instruksi & skema JSON) | `app/Ai/Agents/LoanParser.php` |
+| Konfigurasi provider AI | `config/ai.php` (paket `laravel/ai`) |
 | Pinjaman: simpan baru | `app/Filament/Resources/Loans/Pages/CreateLoan.php` |
 | Pinjaman: isi form edit & simpan | `app/Filament/Resources/Loans/Pages/EditLoan.php` |
 | Cicilan: resource (+ badge menu) | `app/Filament/Resources/LoanInstallments/LoanInstallmentResource.php` |
@@ -645,3 +677,4 @@ php artisan serve        # buka http://localhost:8000/admin
 - [ ] Halaman Cicilan: tab, filter via URL, aksi bayar/batal/massal (6.5).
 - [ ] Dashboard: 3 kartu bulan, tabel Tagihan Bulan Ini (belum dibayar dulu), Ringkasan (6.3).
 - [ ] Sidebar bisa diciutkan; label UI dan format Indonesia.
+- [ ] (Opsional) Isi form dengan AI: prompt + skema JSON 6.4.3, validasi hasil di server, jangan auto-simpan.
